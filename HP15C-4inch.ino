@@ -1,72 +1,78 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// HP-15C Emulator for ESP32 Cheap Yellow Display (CYD)
-// Board:   ESP32-2432S028R  (320×240 ILI9341 + XPT2046 touch)
-// Library: LovyanGFX
+// HP-15C Emulator for ESP32 Hosyond Yellow Board
+// Board:   ESP32 with ST7796 480×320 SPI LCD + XPT2046 resistive touch
+// Library: TFT_eSPI  (driver / pins configured in User_Setup.h)
 //
-// Touch:   Resistive XPT2046 — calibrated via LovyanGFX calibrateTouch()
+// Touch:   Resistive XPT2046 — calibrated via TFT_eSPI calibrateTouch()
 //          Calibration + calculator state saved to SPIFFS; hold ON key to recalibrate.
 //
 // Dean Gienger, Claude, March 2026
-// Board - Classic ESP32 Yellowboard - ESP32 WROOM module with display and touch
 //
 // On first boot up it will perform a calibration of the touch screen - use
 // a stylus to tap all four corners.
 //
 // Partitioning: Standard with SPIFFS.
 //
-// Before programming for first time - use ESP32 Sketch Data Download to 
+// Before programming for first time - use ESP32 Sketch Data Download to
 // download the SPIFFS file system.
 //
 // If you hit the red ON button in lower-left to turn it off - it will store
-// it's state and restore on next power up just like the original will.
-// It will also store the touch screen cal information.   You can force
+// its state and restore on next power up just like the original will.
+// It will also store the touch screen cal information.  You can force
 // a new calibration by pressing the BOOT button on the board.
-//
-// Have tested most of the functions, but haven't yet tested programming.
 //
 // ─────────────────────────────────────────────────────────────────────────────
 
-#include "ESP32_SPI_9341.h"
+#include <TFT_eSPI.h>         // ST7796 driver + XPT2046 touch — pins in User_Setup.h
+#include "HosyondLcd4Pins.h"  // Pin definitions (BOOT_BUTTON_PIN etc.)
 #include "Calculator.h"
 #include <SPIFFS.h>
 
+using fs::File;   // TFT_eSPI pulls in FS.h without a using-directive
+
 // ── Hardware ──────────────────────────────────────────────────────────────────
-LGFX   lcd;
+TFT_eSPI   tft;
 Calculator calc;
 
-// ── Screen / key geometry  (landscape 320×240) ────────────────────────────────
-#define SCR_W     320
-#define SCR_H     240
-#define DISP_H     52    // height of display area at top
+// ── Color helper: 24-bit 0xRRGGBB → RGB565 (constexpr, evaluated at compile time) ──
+constexpr uint16_t rgb565(uint32_t c) {
+  return (uint16_t)(((c >> 8) & 0xF800) | ((c >> 5) & 0x07E0) | ((c >> 3) & 0x001F));
+}
+
+// ── Screen / key geometry  (landscape 480×320) ────────────────────────────────
+#define SCR_W     480
+#define SCR_H     320
+#define DISP_H     70    // height of display area at top
 #define KEY_ROWS    4
 #define KEY_COLS   10
-#define KEY_W      30    // key width  px
-#define KEY_H      44    // key height px
+#define KEY_W      46    // key width  px  (1 + 10*46 + 9*2 = 479 ≈ 480 ✓)
+#define KEY_H      60    // key height px  (72 + 4*60 + 3*2 = 318 ≈ 320 ✓)
 #define KEY_GAP     2    // gap between keys
-#define KEY_X0      1    // left edge of key grid  (1 + 10*30 + 9*2 + 1 = 320 ✓)
+#define KEY_X0      1    // left edge of key grid
 #define KEY_Y0     (DISP_H + 2)   // top edge of key grid
 
-// ── Colors (0xRRGGBB) ─────────────────────────────────────────────────────────
-#define C_BODY      0x282828U
-#define C_DISP_BG   0x0A180AU
-#define C_DISP_TXT  0xE09500U
-#define C_ANN_DIM   0x1A2E0AU
-#define C_ANN_ON    0xE09500U
-#define C_KEY_NUM   0x3C3C3CU
-#define C_KEY_FN    0x303030U
-#define C_KEY_OP    0x343434U
-#define C_KEY_F     0x8C5C00U   // gold
-#define C_KEY_G     0x1A4470U   // blue
-#define C_KEY_ON    0x6E1010U   // red-ish
-#define C_KEY_TEXT  0xE0E0E0U
-#define C_F_LBL     0xCC8800U   // gold label
-#define C_G_LBL     0x4488CCU   // blue label
-#define C_SHIFT_F   0xFF9900U   // f-key glow
-#define C_SHIFT_G   0x2299FFU   // g-key glow
-#define C_PENDING   0xFF6600U   // pending STO/RCL etc.
+// ── Colors (RGB565) ───────────────────────────────────────────────────────────
+static const uint16_t C_BODY     = rgb565(0x282828);
+static const uint16_t C_DISP_BG  = rgb565(0x0A180A);
+static const uint16_t C_DISP_TXT = rgb565(0xE09500);
+static const uint16_t C_ANN_DIM  = rgb565(0x1A2E0A);
+static const uint16_t C_ANN_ON   = rgb565(0xE09500);
+static const uint16_t C_KEY_NUM  = rgb565(0x3C3C3C);
+static const uint16_t C_KEY_FN   = rgb565(0x303030);
+static const uint16_t C_KEY_OP   = rgb565(0x343434);
+static const uint16_t C_KEY_F    = rgb565(0x8C5C00);   // gold
+static const uint16_t C_KEY_G    = rgb565(0x1A4470);   // blue
+static const uint16_t C_KEY_ON   = rgb565(0x6E1010);   // red-ish
+static const uint16_t C_KEY_TEXT = rgb565(0xE0E0E0);
+static const uint16_t C_F_LBL    = rgb565(0xCC8800);   // gold label
+static const uint16_t C_G_LBL    = rgb565(0x4488CC);   // blue label
+static const uint16_t C_SHIFT_F  = rgb565(0xFF9900);   // f-key glow
+static const uint16_t C_SHIFT_G  = rgb565(0x2299FF);   // g-key glow
+static const uint16_t C_PENDING  = rgb565(0xFF6600);   // pending STO/RCL etc.
+static const uint16_t C_SHADOW   = rgb565(0x111111);   // key bottom shadow
 
-// ── GPIO 0 (BOOT button) — hardware calibration trigger ───────────────────────
-#define CAL_BTN_PIN   0               // BOOT button, active LOW
+// ── GPIO (BOOT button) — hardware calibration trigger ─────────────────────────
+#define CAL_BTN_PIN   BOOT_BUTTON_PIN   // GPIO 0, active LOW
 static bool          btnWasPressed = false;
 static unsigned long btnPressMs    = 0;
 static const int     BTN_DEBOUNCE  = 50;   // ms
@@ -88,26 +94,17 @@ static const int     LONGPRESS_MS  = 2000;    // hold ON this long to recalibrat
 #define CAL_FILE    "/touch.bin"
 #define STATE_MAGIC 0x48503135UL   // 'H','P','1','5'
 
-// Binary blob written to SPIFFS on every key press and read at boot.
-// Uses fixed-width types to be stable across builds.
 struct CalcStateBlob {
   uint32_t magic;
-  // Stack
   double   X, Y, Z, T, LastX;
-  // Registers R0–R9
   double   R[10];
-  // Stats accumulators
   double   sX, sY, sX2, sY2, sXY, sN;
-  // Flags 0–3  (uint8_t so no bool-packing surprises)
   uint8_t  flags[4];
-  // Modes
-  uint8_t  angMode;    // AngleMode enum
-  uint8_t  dispMode;   // DispMode enum
+  uint8_t  angMode;
+  uint8_t  dispMode;
   int32_t  dispDec;
-  // Stack / entry state
   uint8_t  stackLift;
   uint8_t  hypMode;
-  // Program memory stub (saved so future programming survives power loss)
   uint8_t  progMem[Calculator::PROG_MAX];
   int32_t  progLen;
 };
@@ -163,19 +160,19 @@ static void loadCalcState() {
 
 // Off-screen sprite for the display face — rendered in RAM and pushed to the
 // screen in a single DMA transfer, eliminating flicker on every key press.
-// Dimensions match the inner display face: (SCR_W-8) × (DISP_H-6) = 312 × 46
-static LGFX_Sprite dispSprite(&lcd);
+// Dimensions match the inner display face: (SCR_W-8) × (DISP_H-6) = 472 × 64
+static TFT_eSprite dispSprite(&tft);
 #define DISP_SPRITE_X  4          // screen x of sprite top-left (= display face x)
 #define DISP_SPRITE_Y  4          // screen y of sprite top-left (= display face y)
-#define DISP_SPRITE_W  (SCR_W-8)  // 312
-#define DISP_SPRITE_H  (DISP_H-6) // 46
+#define DISP_SPRITE_W  (SCR_W-8)  // 472
+#define DISP_SPRITE_H  (DISP_H-6) // 64
 
 // Key pixel position
 static int keyX(int col) { return KEY_X0 + col*(KEY_W+KEY_GAP); }
 static int keyY(int row) { return KEY_Y0 + row*(KEY_H+KEY_GAP); }
 
 // Key background color based on position / type
-static uint32_t keyColor(int row, int col) {
+static uint16_t keyColor(int row, int col) {
   const Key& k = KGRID[row][col];
   if(k.empty) return C_BODY;
   if(k.act == A_SF)  return (calc.shift==SH_F) ? C_SHIFT_F : C_KEY_F;
@@ -198,36 +195,36 @@ static void drawKey(int row, int col) {
   if(row == ENTER_ROW+1 && col == ENTER_COL) return;  // bottom half of ENTER — skip
 
   if(k.empty) {
-    lcd.fillRect(x, y, KEY_W, KEY_H, C_BODY);
+    tft.fillRect(x, y, KEY_W, KEY_H, C_BODY);
     return;
   }
 
   int kh = (row == ENTER_ROW && col == ENTER_COL) ? ENTER_H : KEY_H;
-  uint32_t bg = keyColor(row, col);
-  lcd.fillRoundRect(x, y, KEY_W, kh, 3, bg);
-  lcd.drawFastHLine(x+2, y+kh-1, KEY_W-4, 0x111111U);
+  uint16_t bg = keyColor(row, col);
+  tft.fillRoundRect(x, y, KEY_W, kh, 3, bg);
+  tft.drawFastHLine(x+2, y+kh-1, KEY_W-4, C_SHADOW);
 
   if(k.flbl[0]) {
-    lcd.setTextColor(C_F_LBL, bg);
-    lcd.setFont(&fonts::Font0);
-    lcd.setTextSize(1);
-    lcd.setTextDatum(lgfx::top_center);
-    lcd.drawString(k.flbl, x + KEY_W/2, y + 2);
+    tft.setTextColor(C_F_LBL, bg);
+    tft.setTextFont(1);
+    tft.setTextSize(1);
+    tft.setTextDatum(TC_DATUM);
+    tft.drawString(k.flbl, x + KEY_W/2, y + 2);
   }
 
-  lcd.setTextColor(C_KEY_TEXT, bg);
+  tft.setTextColor(C_KEY_TEXT, bg);
   int lblLen = strlen(k.lbl);
-  if(lblLen <= 2) { lcd.setFont(&fonts::Font2); lcd.setTextSize(1); }
-  else            { lcd.setFont(&fonts::Font0); lcd.setTextSize(1); }
-  lcd.setTextDatum(lgfx::middle_center);
-  lcd.drawString(k.lbl, x + KEY_W/2, y + kh/2);
+  if(lblLen <= 2) { tft.setTextFont(2); tft.setTextSize(1); }
+  else            { tft.setTextFont(1); tft.setTextSize(1); }
+  tft.setTextDatum(MC_DATUM);
+  tft.drawString(k.lbl, x + KEY_W/2, y + kh/2);
 
   if(k.glbl[0]) {
-    lcd.setTextColor(C_G_LBL, bg);
-    lcd.setFont(&fonts::Font0);
-    lcd.setTextSize(1);
-    lcd.setTextDatum(lgfx::bottom_center);
-    lcd.drawString(k.glbl, x + KEY_W/2, y + kh - 2);
+    tft.setTextColor(C_G_LBL, bg);
+    tft.setTextFont(1);
+    tft.setTextSize(1);
+    tft.setTextDatum(BC_DATUM);
+    tft.drawString(k.glbl, x + KEY_W/2, y + kh - 2);
   }
 }
 
@@ -240,16 +237,16 @@ static void drawAllKeys() {
 // Render the display area into the sprite then push it to the screen in one
 // DMA transfer.  No full-screen clear → no flicker on key presses.
 static void drawDisplay() {
-  int sw = dispSprite.width();   // 312
-  int sh = dispSprite.height();  // 46
+  int sw = dispSprite.width();   // 472
+  int sh = dispSprite.height();  // 64
 
   dispSprite.fillSprite(C_DISP_BG);
 
   // ── Annunciators (top row) ─────────────────────────────────────────────
   // All coordinates are relative to the sprite (0,0) = screen (4,4)
-  dispSprite.setFont(&fonts::Font0);
+  dispSprite.setTextFont(1);
   dispSprite.setTextSize(1);
-  dispSprite.setTextDatum(lgfx::top_left);
+  dispSprite.setTextDatum(TL_DATUM);
 
   dispSprite.setTextColor((calc.angMode==ANG_DEG)?C_ANN_ON:C_ANN_DIM, C_DISP_BG);
   dispSprite.drawString("DEG", 2, 1);
@@ -278,14 +275,14 @@ static void drawDisplay() {
   }
 
   dispSprite.setTextColor(C_ANN_DIM, C_DISP_BG);
-  dispSprite.setTextDatum(lgfx::top_right);
+  dispSprite.setTextDatum(TR_DATUM);
   String yStr = "Y:" + calc.stackStr(calc.Y);
   dispSprite.drawString(yStr.c_str(), sw - 2, 1);
 
   // ── Main display value ─────────────────────────────────────────────────
-  dispSprite.setTextDatum(lgfx::middle_right);
+  dispSprite.setTextDatum(MR_DATUM);
   dispSprite.setTextColor(C_DISP_TXT, C_DISP_BG);
-  dispSprite.setFont(&fonts::Font4);
+  dispSprite.setTextFont(4);
   dispSprite.setTextSize(1);
   dispSprite.drawString(calc.displayStr().c_str(), sw - 2, sh/2 + 8);
 
@@ -294,9 +291,9 @@ static void drawDisplay() {
 }
 
 static void drawScreen() {
-  lcd.fillScreen(C_BODY);
+  tft.fillScreen(C_BODY);
   // Draw bezel around display face (drawn once; not part of sprite)
-  lcd.fillRoundRect(2, 2, SCR_W-4, DISP_H-2, 4, 0x0A0A0AU);
+  tft.fillRoundRect(2, 2, SCR_W-4, DISP_H-2, 4, rgb565(0x0A0A0A));
   drawDisplay();   // pushes sprite over bezel interior
   drawAllKeys();
 }
@@ -305,7 +302,6 @@ static void drawScreen() {
 // TOUCH → KEY
 // ─────────────────────────────────────────────────────────────────────────────
 static bool mapToKey(int tx, int ty, int &row, int &col) {
-  // tx, ty are screen coordinates in landscape (0-319, 0-239)
   col = (tx - KEY_X0) / (KEY_W + KEY_GAP);
   row = (ty - KEY_Y0) / (KEY_H + KEY_GAP);
   if(col<0||col>=KEY_COLS||row<0||row>=KEY_ROWS) return false;
@@ -353,7 +349,7 @@ static void handleKey(int row, int col) {
 static void flashKey(int row, int col) {
   int x = keyX(col), y = keyY(row);
   int kh = (row == ENTER_ROW && col == ENTER_COL) ? ENTER_H : KEY_H;
-  lcd.fillRoundRect(x, y, KEY_W, kh, 3, 0x666666U);
+  tft.fillRoundRect(x, y, KEY_W, kh, 3, rgb565(0x666666));
   delay(40);
 }
 
@@ -361,8 +357,8 @@ static void flashKey(int row, int col) {
 // TOUCH READING
 // ─────────────────────────────────────────────────────────────────────────────
 static void pollTouch() {
-  lgfx::v1::touch_point_t tp;
-  bool pressed = lcd.getTouch(&tp);
+  uint16_t tx, ty;
+  bool pressed = tft.getTouch(&tx, &ty);
 
   if(pressed && !wasPressed) {
     // ── Touch down ────────────────────────────────────────────────────────
@@ -373,7 +369,7 @@ static void pollTouch() {
       longFired = false;
       pressRow = -1; pressCol = -1;
       int row, col;
-      if(mapToKey(tp.x, tp.y, row, col)) {
+      if(mapToKey((int)tx, (int)ty, row, col)) {
         pressRow = row; pressCol = col;
       }
     }
@@ -382,12 +378,11 @@ static void pollTouch() {
     if(!longFired && pressRow >= 0 && KGRID[pressRow][pressCol].act == A_ON) {
       if(millis() - pressStartMs >= LONGPRESS_MS) {
         longFired = true;
-        // Show brief countdown indicator on display before launching cal
-        lcd.fillScreen(C_BODY);
-        lcd.setTextColor(C_F_LBL, C_BODY);
-        lcd.setFont(&fonts::Font4);
-        lcd.setTextDatum(lgfx::middle_center);
-        lcd.drawString("Recalibrating...", lcd.width()/2, lcd.height()/2);
+        tft.fillScreen(C_BODY);
+        tft.setTextColor(C_F_LBL, C_BODY);
+        tft.setTextFont(4);
+        tft.setTextDatum(MC_DATUM);
+        tft.drawString("Recalibrating...", tft.width()/2, tft.height()/2);
         delay(600);
         runCalibration();
         drawScreen();
@@ -412,20 +407,21 @@ static void pollTouch() {
 // TOUCH CALIBRATION  (stored in SPIFFS as CAL_FILE)
 // ─────────────────────────────────────────────────────────────────────────────
 static void runCalibration() {
-  lcd.fillScreen(0xFFFF00U);  // yellow
-  lcd.setTextColor(0x000000U);
-  lcd.setTextDatum(lgfx::middle_center);
-  lcd.setFont(&fonts::Font4);
-  lcd.drawString("TOUCH CALIBRATION", lcd.width()/2, lcd.height()/2 - 30);
-  lcd.setFont(&fonts::Font2);
-  lcd.drawString("Touch each arrow tip", lcd.width()/2, lcd.height()/2 + 10);
-  lcd.drawString("in the order shown",  lcd.width()/2, lcd.height()/2 + 34);
+  tft.fillScreen(rgb565(0xFFFF00));  // yellow
+  tft.setTextColor(rgb565(0x000000), rgb565(0xFFFF00));
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextFont(4);
+  tft.drawString("TOUCH CALIBRATION", tft.width()/2, tft.height()/2 - 30);
+  tft.setTextFont(2);
+  tft.drawString("Touch each arrow tip", tft.width()/2, tft.height()/2 + 10);
+  tft.drawString("in the order shown",   tft.width()/2, tft.height()/2 + 34);
 
-  uint16_t calData[8];
-  lcd.calibrateTouch(calData,
-                     0xFFFFFFU,   // fg (white arrows)
-                     0x000000U,   // bg (black background)
-                     std::max(lcd.width(), lcd.height()) >> 3);
+  uint16_t calData[5];
+  int calSize = (tft.width() > tft.height() ? tft.width() : tft.height()) >> 3;
+  tft.calibrateTouch(calData,
+                     rgb565(0xFFFFFF),   // fg (white arrows)
+                     rgb565(0x000000),   // bg (black background)
+                     calSize);
 
   File f = SPIFFS.open(CAL_FILE, FILE_WRITE);
   if(f){ f.write((uint8_t*)calData, sizeof(calData)); f.close();
@@ -434,7 +430,7 @@ static void runCalibration() {
 }
 
 static void touchSetup() {
-  uint16_t calData[8];
+  uint16_t calData[5];
   bool hasCal = false;
   if(SPIFFS.exists(CAL_FILE)){
     File f = SPIFFS.open(CAL_FILE, FILE_READ);
@@ -444,7 +440,7 @@ static void touchSetup() {
     }
   }
   if(hasCal){
-    lcd.setTouchCalibrate(calData);
+    tft.setTouch(calData);
     Serial.println("Touch calibration loaded from SPIFFS.");
   } else {
     Serial.println("No saved calibration — running calibration.");
@@ -461,10 +457,9 @@ void setup() {
 
   pinMode(CAL_BTN_PIN, INPUT_PULLUP);   // GPIO 0 BOOT button
 
-  lcd.init();
-  lcd.setRotation(1);       // landscape: 320 wide, 240 tall
-  lcd.setBrightness(220);
-  lcd.setColorDepth(16);
+  tft.init();
+  tft.setRotation(1);       // landscape: 480 wide, 320 tall
+  tft.setSwapBytes(true);   // correct byte order for RGB565 on ST7796
 
   // Mount SPIFFS (true = format partition if mount fails)
   if(!SPIFFS.begin(true)){
@@ -488,7 +483,7 @@ static void pollCalButton() {
   unsigned long now = millis();
 
   if(pressed && !btnWasPressed) {
-    btnPressMs = now;                 // record press start
+    btnPressMs = now;
   } else if(!pressed && btnWasPressed) {
     if(now - btnPressMs >= BTN_DEBOUNCE) {
       Serial.println("BOOT button: launching calibration.");
