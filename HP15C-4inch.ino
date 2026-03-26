@@ -4,17 +4,21 @@
 // Library: TFT_eSPI  (driver / pins configured in User_Setup.h)
 //
 // Touch:   Resistive XPT2046 — calibrated via TFT_eSPI calibrateTouch()
-//          Calibration + calculator state saved to SPIFFS; hold ON key to recalibrate.
+//          Calibration + calculator state saved to ESP32 Preferences (NVS).
+//          Hold ON key to recalibrate; press BOOT button to force recalibration.
 //
 // Dean Gienger, Claude, March 2026
+//
+// Version history:
+//   V1.0  26-Mar-2026  Initial release
+#define FW_VERSION  "V1.0"
+#define FW_DATE     "26-Mar-2026"
+#define FW_LABEL    "HP15C-esp " FW_VERSION " " FW_DATE
 //
 // On first boot up it will perform a calibration of the touch screen - use
 // a stylus to tap all four corners.
 //
-// Partitioning: Standard with SPIFFS.
-//
-// Before programming for first time - use ESP32 Sketch Data Download to
-// download the SPIFFS file system.
+// Partitioning: Any standard partition table (no SPIFFS partition required).
 //
 // If you hit the red ON button in lower-left to turn it off - it will store
 // its state and restore on next power up just like the original will.
@@ -26,9 +30,7 @@
 #include <TFT_eSPI.h>         // ST7796 driver + XPT2046 touch — pins in User_Setup.h
 #include "HosyondLcd4Pins.h"  // Pin definitions (BOOT_BUTTON_PIN etc.)
 #include "Calculator.h"
-#include <SPIFFS.h>
-
-using fs::File;   // TFT_eSPI pulls in FS.h without a using-directive
+#include <Preferences.h>
 
 // ── Hardware ──────────────────────────────────────────────────────────────────
 TFT_eSPI   tft;
@@ -88,11 +90,66 @@ static const int     DEBOUNCE_MS   = 180;
 static const int     LONGPRESS_MS  = 2000;    // hold ON this long to recalibrate
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SPIFFS PERSISTENCE — calculator state + touch calibration
+// PREFERENCES PERSISTENCE — calculator state + touch calibration (ESP32 NVS)
 // ─────────────────────────────────────────────────────────────────────────────
-#define STATE_FILE  "/calc.bin"
-#define CAL_FILE    "/touch.bin"
-#define STATE_MAGIC 0x48503135UL   // 'H','P','1','5'
+#define PREF_NS     "hp15c"
+#define PREF_STATE  "state"
+#define PREF_CAL    "caldata"
+#define PREF_BRIGHT "bright"
+#define STATE_MAGIC 0x48503135UL   // 'H','P','1','5' — version guard
+
+static Preferences prefs;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// BACKLIGHT PWM — 100 Hz, 20 steps, GPIO 27
+// Requires ESP32 Arduino core 3.x (ledcAttach / ledcWrite new API)
+// ─────────────────────────────────────────────────────────────────────────────
+#define BL_STEPS    20       // user-visible intensity steps (1 = dim, 20 = full)
+#define BL_MIN_PWM  13       // PWM duty at step 1 (~5%, always visible)
+#define BL_MAX_PWM  255      // PWM duty at step 20 (100%)
+#define BL_FREQ_HZ  100      // 100 Hz PWM — no perceptible flicker
+#define BL_BITS     8        // 8-bit resolution (duty 0–255)
+
+// Backlight menu layout constants (shared by drawBrightMenu / showBrightMenu)
+static const int BL_SL_X0   = 55;    // slider track left x
+static const int BL_SL_X1   = 425;   // slider track right x
+static const int BL_SL_Y    = 158;   // slider center y
+static const int BL_SL_TH   = 10;    // track height px
+static const int BL_SL_TR   = 15;    // thumb radius px
+static const int BL_BTN_Y   = 252;   // button top y
+static const int BL_BTN_H   = 42;    // button height px
+static const int BL_CBTN_X  = 55;    // CLOSE button left x
+static const int BL_CBTN_W  = 150;   // CLOSE button width
+static const int BL_SBTN_X  = 275;   // SAVE button left x
+static const int BL_SBTN_W  = 150;   // SAVE button width
+
+static int blStep = 15;   // current intensity step (1..BL_STEPS); default 75%
+
+static void setBacklight(int step) {
+  blStep = constrain(step, 1, BL_STEPS);
+  int pwm = map(blStep, 1, BL_STEPS, BL_MIN_PWM, BL_MAX_PWM);
+  ledcWrite(LCD_BACKLIGHT_PIN, pwm);
+}
+
+static void initBacklight() {
+  ledcAttach(LCD_BACKLIGHT_PIN, BL_FREQ_HZ, BL_BITS);
+  setBacklight(blStep);
+}
+
+static void saveBrightness() {
+  prefs.begin(PREF_NS, false);
+  prefs.putUChar(PREF_BRIGHT, (uint8_t)blStep);
+  prefs.end();
+  Serial.printf("Brightness saved: step %d\n", blStep);
+}
+
+static void loadBrightness() {
+  prefs.begin(PREF_NS, true);
+  uint8_t v = prefs.getUChar(PREF_BRIGHT, 15);   // default step 15 (75%)
+  prefs.end();
+  blStep = constrain((int)v, 1, BL_STEPS);
+  Serial.printf("Brightness loaded: step %d\n", blStep);
+}
 
 struct CalcStateBlob {
   uint32_t magic;
@@ -125,19 +182,20 @@ static void saveCalcState() {
   memcpy(b.progMem, calc.progMem, Calculator::PROG_MAX);
   b.progLen  = (int32_t)calc.progLen;
 
-  File f = SPIFFS.open(STATE_FILE, FILE_WRITE);
-  if(f){ f.write((uint8_t*)&b, sizeof(b)); f.close(); }
-  else  { Serial.println("saveCalcState: open failed"); }
+  prefs.begin(PREF_NS, false);
+  prefs.putBytes(PREF_STATE, &b, sizeof(b));
+  prefs.end();
 }
 
 static void loadCalcState() {
-  if(!SPIFFS.exists(STATE_FILE)){ Serial.println("No saved state."); return; }
-  File f = SPIFFS.open(STATE_FILE, FILE_READ);
-  if(!f){ Serial.println("loadCalcState: open failed"); return; }
   CalcStateBlob b;
-  bool ok = (f.read((uint8_t*)&b, sizeof(b)) == sizeof(b)) && (b.magic == STATE_MAGIC);
-  f.close();
-  if(!ok){ Serial.println("State file corrupt — using defaults."); return; }
+  prefs.begin(PREF_NS, true);
+  size_t n = prefs.getBytes(PREF_STATE, &b, sizeof(b));
+  prefs.end();
+  if(n != sizeof(b) || b.magic != STATE_MAGIC){
+    Serial.println("No saved state.");
+    return;
+  }
 
   calc.X=b.X; calc.Y=b.Y; calc.Z=b.Z; calc.T=b.T; calc.LastX=b.LastX;
   for(int i=0;i<10;i++) calc.R[i]=b.R[i];
@@ -299,6 +357,133 @@ static void drawScreen() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// BACKLIGHT INTENSITY MENU
+// Opened by double-tapping the '.' key. CLOSE reverts; SAVE commits to NVS.
+// ─────────────────────────────────────────────────────────────────────────────
+static void drawBrightMenu(int step) {
+  const uint16_t panelBg  = rgb565(0x252525);
+  const uint16_t trackBg  = rgb565(0x404040);
+  const uint16_t trackFg  = rgb565(0xCC8800);   // gold fill
+  const uint16_t thumbCol = rgb565(0xFFFFFF);
+  const uint16_t thumbRim = rgb565(0x888888);
+  const uint16_t tickCol  = rgb565(0x666666);
+  const uint16_t closeBg  = rgb565(0x6E1010);
+  const uint16_t saveBg   = rgb565(0x1A5C1A);
+  const uint16_t btnTxt   = rgb565(0xE0E0E0);
+
+  // Full-screen dark backdrop + panel
+  tft.fillScreen(rgb565(0x101010));
+  tft.fillRoundRect(20, 15, 440, 290, 8, panelBg);
+  tft.drawRoundRect(20, 15, 440, 290, 8, rgb565(0x555555));
+
+  // Title
+  tft.setTextDatum(TC_DATUM);
+  tft.setTextFont(4);
+  tft.setTextColor(C_F_LBL, panelBg);
+  tft.drawString("BACKLIGHT", SCR_W / 2, 28);
+
+  // Sub-label
+  tft.setTextFont(2);
+  tft.setTextColor(rgb565(0x909090), panelBg);
+  tft.drawString("Drag slider to adjust intensity", SCR_W / 2, 76);
+
+  // ── Slider ───────────────────────────────────────────────────────────────
+  // Track (background)
+  tft.fillRoundRect(BL_SL_X0, BL_SL_Y - BL_SL_TH / 2,
+                    BL_SL_X1 - BL_SL_X0, BL_SL_TH, 5, trackBg);
+
+  // Filled portion (gold, from left to thumb)
+  int thumbX = map(step, 1, BL_STEPS, BL_SL_X0, BL_SL_X1);
+  if(thumbX > BL_SL_X0 + 4)
+    tft.fillRoundRect(BL_SL_X0, BL_SL_Y - BL_SL_TH / 2,
+                      thumbX - BL_SL_X0, BL_SL_TH, 5, trackFg);
+
+  // Tick marks below track (one per step)
+  for(int i = 1; i <= BL_STEPS; i++) {
+    int tx = map(i, 1, BL_STEPS, BL_SL_X0, BL_SL_X1);
+    tft.drawFastVLine(tx, BL_SL_Y + BL_SL_TH / 2 + 4, 7, tickCol);
+  }
+
+  // Thumb circle
+  tft.fillCircle(thumbX, BL_SL_Y, BL_SL_TR, thumbCol);
+  tft.drawCircle(thumbX, BL_SL_Y, BL_SL_TR, thumbRim);
+
+  // ── Value label ───────────────────────────────────────────────────────────
+  char buf[20];
+  int pct = (step * 100 + BL_STEPS / 2) / BL_STEPS;
+  snprintf(buf, sizeof(buf), "%d%%  (%d / %d)", pct, step, BL_STEPS);
+  tft.setTextFont(4);
+  tft.setTextColor(rgb565(0xE0E0E0), panelBg);
+  tft.setTextDatum(TC_DATUM);
+  tft.drawString(buf, SCR_W / 2, 196);
+
+  // ── Buttons ───────────────────────────────────────────────────────────────
+  tft.fillRoundRect(BL_CBTN_X, BL_BTN_Y, BL_CBTN_W, BL_BTN_H, 6, closeBg);
+  tft.setTextColor(btnTxt, closeBg);
+  tft.setTextFont(4);
+  tft.setTextDatum(MC_DATUM);
+  tft.drawString("CLOSE", BL_CBTN_X + BL_CBTN_W / 2, BL_BTN_Y + BL_BTN_H / 2);
+
+  tft.fillRoundRect(BL_SBTN_X, BL_BTN_Y, BL_SBTN_W, BL_BTN_H, 6, saveBg);
+  tft.setTextColor(btnTxt, saveBg);
+  tft.setTextDatum(MC_DATUM);
+  tft.drawString("SAVE", BL_SBTN_X + BL_SBTN_W / 2, BL_BTN_Y + BL_BTN_H / 2);
+
+  // Version label — bottom-center of panel
+  tft.setTextFont(1);
+  tft.setTextColor(rgb565(0xFFFFFF), panelBg);
+  tft.setTextDatum(BC_DATUM);
+  tft.drawString(FW_LABEL, SCR_W / 2, 300);
+}
+
+// Blocking modal loop — returns when the user taps CLOSE or SAVE.
+static void showBrightMenu() {
+  int savedStep = blStep;
+  drawBrightMenu(blStep);
+
+  bool prevPressed = false;
+  bool dragging    = false;
+
+  while(true) {
+    uint16_t tx, ty;
+    bool pressed = tft.getTouch(&tx, &ty);
+
+    if(pressed) {
+      if(!prevPressed) {
+        // Fresh touch-down — hit-test buttons first
+        bool onClose = ((int)tx >= BL_CBTN_X && (int)tx < BL_CBTN_X + BL_CBTN_W &&
+                        (int)ty >= BL_BTN_Y   && (int)ty < BL_BTN_Y  + BL_BTN_H);
+        bool onSave  = ((int)tx >= BL_SBTN_X && (int)tx < BL_SBTN_X + BL_SBTN_W &&
+                        (int)ty >= BL_BTN_Y   && (int)ty < BL_BTN_Y  + BL_BTN_H);
+
+        if(onClose) { setBacklight(savedStep); break; }   // revert & exit
+        if(onSave)  { saveBrightness(); saveCalcState(); break; }   // commit & exit
+
+        // Start dragging if touch lands near the slider track / thumb
+        bool onSlider = (abs((int)ty - BL_SL_Y) <= BL_SL_TR + 10 &&
+                         (int)tx >= BL_SL_X0 - BL_SL_TR &&
+                         (int)tx <= BL_SL_X1 + BL_SL_TR);
+        if(onSlider) dragging = true;
+      }
+
+      if(dragging) {
+        int newStep = map(constrain((int)tx, BL_SL_X0, BL_SL_X1),
+                          BL_SL_X0, BL_SL_X1, 1, BL_STEPS);
+        if(newStep != blStep) {
+          setBacklight(newStep);
+          drawBrightMenu(blStep);   // live preview
+        }
+      }
+    } else {
+      dragging = false;
+    }
+
+    prevPressed = pressed;
+    delay(10);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // TOUCH → KEY
 // ─────────────────────────────────────────────────────────────────────────────
 static bool mapToKey(int tx, int ty, int &row, int &col) {
@@ -318,12 +503,29 @@ static bool mapToKey(int tx, int ty, int &row, int &col) {
   return true;
 }
 
+static unsigned long lastDotMs    = 0;
+static const int     DOUBLE_DOT_MS = 500;   // ms window for double-tap detection
+
 static void handleKey(int row, int col) {
   const Key& k = KGRID[row][col];
   Action a = k.act;
 
   if(calc.shift == SH_F && k.fact != A_NONE) a = k.fact;
   if(calc.shift == SH_G && k.gact != A_NONE) a = k.gact;
+
+  // Double-tap unshifted '.' → open backlight menu (second tap is consumed)
+  if(a == A_DOT) {
+    unsigned long now = millis();
+    if(now - lastDotMs < DOUBLE_DOT_MS) {
+      lastDotMs = 0;          // reset so a triple-tap doesn't re-open immediately
+      showBrightMenu();
+      drawScreen();
+      return;
+    }
+    lastDotMs = now;
+  } else {
+    lastDotMs = 0;            // any other key resets the double-tap window
+  }
 
   ShiftSt prevShift = calc.shift;
 
@@ -404,7 +606,7 @@ static void pollTouch() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// TOUCH CALIBRATION  (stored in SPIFFS as CAL_FILE)
+// TOUCH CALIBRATION  (stored in Preferences NVS as PREF_CAL)
 // ─────────────────────────────────────────────────────────────────────────────
 static void runCalibration() {
   tft.fillScreen(rgb565(0xFFFF00));  // yellow
@@ -423,25 +625,20 @@ static void runCalibration() {
                      rgb565(0x000000),   // bg (black background)
                      calSize);
 
-  File f = SPIFFS.open(CAL_FILE, FILE_WRITE);
-  if(f){ f.write((uint8_t*)calData, sizeof(calData)); f.close();
-         Serial.println("Touch calibration saved to SPIFFS."); }
-  else  { Serial.println("runCalibration: save failed"); }
+  prefs.begin(PREF_NS, false);
+  prefs.putBytes(PREF_CAL, calData, sizeof(calData));
+  prefs.end();
+  Serial.println("Touch calibration saved to Preferences.");
 }
 
 static void touchSetup() {
   uint16_t calData[5];
-  bool hasCal = false;
-  if(SPIFFS.exists(CAL_FILE)){
-    File f = SPIFFS.open(CAL_FILE, FILE_READ);
-    if(f && f.read((uint8_t*)calData, sizeof(calData)) == sizeof(calData)){
-      hasCal = true;
-      f.close();
-    }
-  }
-  if(hasCal){
+  prefs.begin(PREF_NS, true);
+  size_t n = prefs.getBytes(PREF_CAL, calData, sizeof(calData));
+  prefs.end();
+  if(n == sizeof(calData)){
     tft.setTouch(calData);
-    Serial.println("Touch calibration loaded from SPIFFS.");
+    Serial.println("Touch calibration loaded from Preferences.");
   } else {
     Serial.println("No saved calibration — running calibration.");
     runCalibration();
@@ -461,16 +658,14 @@ void setup() {
   tft.setRotation(1);       // landscape: 480 wide, 320 tall
   tft.setSwapBytes(true);   // correct byte order for RGB565 on ST7796
 
-  // Mount SPIFFS (true = format partition if mount fails)
-  if(!SPIFFS.begin(true)){
-    Serial.println("SPIFFS mount failed — partition formatted.");
-  }
+  loadBrightness();         // restore saved backlight step from NVS
+  initBacklight();          // start 100 Hz PWM on GPIO 27 at saved intensity
 
   // Allocate off-screen sprite for flicker-free display updates
   dispSprite.setColorDepth(16);
   dispSprite.createSprite(DISP_SPRITE_W, DISP_SPRITE_H);
 
-  touchSetup();     // load or run touch calibration (uses SPIFFS)
+  touchSetup();     // load or run touch calibration (uses Preferences/NVS)
   loadCalcState();  // restore stack, registers, modes, program memory
 
   drawScreen();
